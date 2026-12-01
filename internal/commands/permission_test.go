@@ -14,7 +14,10 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
+	"github.com/authzed/authzed-go/pkg/requestmeta"
 	v1 "github.com/authzed/authzed-go/proto/authzed/api/v1"
 	"github.com/authzed/spicedb/pkg/genutil/slicez"
 	"github.com/authzed/spicedb/pkg/spiceerrors"
@@ -73,6 +76,7 @@ func TestCheckErrorWithDebugInformation(t *testing.T) {
 	cmd.Flags().Bool("error-on-no-permission", false, "if true, zed will return exit code 1 if subject does not have unconditional permission")
 	cmd.Flags().String("caveat-context", "", "the caveat context to send along with the check, in JSON form")
 	registerConsistencyFlags(cmd.Flags())
+	registerDispatchStrategyFlag(cmd.Flags())
 
 	err := checkCmdFunc(cmd, []string{"object:1", "perm", "object:2"})
 	require.Error(t, err)
@@ -96,6 +100,7 @@ func TestCheckErrorWithInvalidDebugInformation(t *testing.T) {
 	cmd.Flags().Bool("error-on-no-permission", false, "if true, zed will return exit code 1 if subject does not have unconditional permission")
 	cmd.Flags().String("caveat-context", "", "the caveat context to send along with the check, in JSON form")
 	registerConsistencyFlags(cmd.Flags())
+	registerDispatchStrategyFlag(cmd.Flags())
 
 	err := checkCmdFunc(cmd, []string{"object:1", "perm", "object:2"})
 	require.Error(t, err)
@@ -278,5 +283,84 @@ func testLookupResourcesCommand(t *testing.T, limit uint32, batchSize uint32, de
 		zedtesting.BoolFlag{FlagName: "json"},
 		zedtesting.StringFlag{FlagName: "cursor"},
 		zedtesting.BoolFlag{FlagName: "show-cursor", FlagValue: false},
-		zedtesting.BoolFlag{FlagName: "debug", FlagValue: debug})
+		zedtesting.BoolFlag{FlagName: "debug", FlagValue: debug},
+		zedtesting.StringFlag{FlagName: "dispatch-strategy"})
+}
+
+// errRecorded fails the requests of recordingClient once it records them.
+var errRecorded = status.Error(codes.Aborted, "recorded")
+
+// recordingClient records the outgoing metadata of the permission requests it receives, and
+// fails them with errRecorded.
+type recordingClient struct {
+	v1.SchemaServiceClient
+	v1.PermissionsServiceClient
+	v1.WatchServiceClient
+	v1.ExperimentalServiceClient
+
+	outgoing metadata.MD
+}
+
+func (m *recordingClient) record(ctx context.Context) error {
+	m.outgoing, _ = metadata.FromOutgoingContext(ctx)
+	return errRecorded
+}
+
+func (m *recordingClient) CheckPermission(ctx context.Context, _ *v1.CheckPermissionRequest, _ ...grpc.CallOption) (*v1.CheckPermissionResponse, error) {
+	return nil, m.record(ctx)
+}
+
+func (m *recordingClient) CheckBulkPermissions(ctx context.Context, _ *v1.CheckBulkPermissionsRequest, _ ...grpc.CallOption) (*v1.CheckBulkPermissionsResponse, error) {
+	return nil, m.record(ctx)
+}
+
+func (m *recordingClient) LookupResources(ctx context.Context, _ *v1.LookupResourcesRequest, _ ...grpc.CallOption) (grpc.ServerStreamingClient[v1.LookupResourcesResponse], error) {
+	return nil, m.record(ctx)
+}
+
+func (m *recordingClient) LookupSubjects(ctx context.Context, _ *v1.LookupSubjectsRequest, _ ...grpc.CallOption) (grpc.ServerStreamingClient[v1.LookupSubjectsResponse], error) {
+	return nil, m.record(ctx)
+}
+
+func TestDispatchStrategyFlag(t *testing.T) {
+	const override = "prefer_secondary(['tiger'], duration('50ms'))"
+
+	// The commands are built as zed builds them, so the flag must be registered on each one.
+	for _, command := range []struct {
+		name string
+		args []string
+	}{
+		{name: "check", args: []string{"document:1", "view", "user:1"}},
+		{name: "bulk", args: []string{"document:1#view@user:1"}},
+		{name: "lookup-resources", args: []string{"document", "view", "user:1"}},
+		{name: "lookup-subjects", args: []string{"document:1", "view", "user"}},
+	} {
+		for _, tc := range []struct {
+			name     string
+			flag     string
+			expected []string
+		}{
+			{name: "unset", flag: "", expected: nil},
+			{name: "set", flag: override, expected: []string{override}},
+		} {
+			t.Run(command.name+"/"+tc.name, func(t *testing.T) {
+				recording := &recordingClient{}
+				originalClient := client.NewClient
+				client.NewClient = func(*cobra.Command) (client.Client, error) { return recording, nil }
+				defer func() {
+					client.NewClient = originalClient
+				}()
+
+				root := &cobra.Command{Use: "zed"}
+				RegisterPermissionCmd(root)
+				cmd, _, err := root.Find([]string{"permission", command.name})
+				require.NoError(t, err)
+				require.NoError(t, cmd.Flags().Set("dispatch-strategy", tc.flag))
+				cmd.SetContext(t.Context())
+
+				require.ErrorContains(t, cmd.RunE(cmd, command.args), "recorded")
+				require.Equal(t, tc.expected, recording.outgoing.Get(string(requestmeta.RequestDispatchStrategyKey)))
+			})
+		}
+	}
 }
