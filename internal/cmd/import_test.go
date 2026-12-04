@@ -195,8 +195,9 @@ func TestImportCmdRelationsOnly(t *testing.T) {
 
 // TestImportCmdRelationsOnlyAlreadyPrefixed is a regression test for #460:
 // importing relationships that are already prefixed (e.g. from a prefixed
-// schemaFile) with --schema=false must not double the auto-detected prefix
-// (`prefixtest/resource` becoming `prefixtest/prefixtest/resource`).
+// schemaFile) with --schema=false must not double the prefix given by
+// --schema-definition-prefix (`prefixtest/resource` becoming
+// `prefixtest/prefixtest/resource`).
 func TestImportCmdRelationsOnlyAlreadyPrefixed(t *testing.T) {
 	cmd := zedtesting.CreateTestCobraCommandWithFlagValue(
 		t,
@@ -221,20 +222,16 @@ func TestImportCmdRelationsOnlyAlreadyPrefixed(t *testing.T) {
 	c, err := zedtesting.ClientFromConn(conn)(cmd)
 	require.NoError(t, err)
 
-	// Write a prefixed schema so prefix auto-detection returns "prefixtest".
+	// Write the prefixed schema the relationships refer to.
 	schemaBytes, err := os.ReadFile(filepath.Join("import-test", "prefixed-schema.zed"))
 	require.NoError(t, err)
 	_, err = c.WriteSchema(ctx, &v1.WriteSchemaRequest{Schema: string(schemaBytes)})
 	require.NoError(t, err)
 
-	// Mirror the import command: auto-detect the prefix from the running
-	// server, then import already-prefixed relationships with --schema=false.
-	prefix, err := determinePrefixForSchema(ctx, "", c, nil)
-	require.NoError(t, err)
-	require.Equal(t, "prefixtest", prefix)
-
+	// Import already-prefixed relationships with --schema=false and
+	// --schema-definition-prefix=prefixtest.
 	f := filepath.Join("import-test", "prefixed-relations-validation-file.yaml")
-	require.NoError(t, importCmdFunc(cmd, c, c, prefix, f))
+	require.NoError(t, importCmdFunc(cmd, c, c, "prefixtest", f))
 
 	// The relationship must land at prefixtest/resource, not the doubled
 	// prefixtest/prefixtest/resource (which would fail with FailedPrecondition).
