@@ -413,22 +413,44 @@ func backupModern(ctx context.Context, spiceClient client.Client, encoder backup
 		return err
 	}
 
+	// A failed stream is reopened from the last cursor after a backoff.
+	// retries counts the reopens in a row. Receiving a batch resets it and
+	// the backoff, so an export that keeps making progress can resume any
+	// number of times.
+	backoffInterval := newRetryBackoff()
+	retries := 0
 	for msg, err := stream.Recv(); !errors.Is(err, io.EOF); msg, err = stream.Recv() {
 		switch {
 		case isCanceled(err) || isCanceled(ctx.Err()):
 			return context.Canceled
-		case isRetryableError(err):
+		// Internal is what the client reports when the stream is reset
+		// mid-export, for example by a proxy between zed and SpiceDB.
+		case isRetryableError(err) || isGRPCCode(err, codes.Internal):
+			if retries == defaultMaxRetries {
+				return fmt.Errorf("export made no progress after %d retries: %w", retries, err)
+			}
+			retries++
+			log.Warn().Err(err).Int("attempt", retries).Msg("export stream failed, resuming")
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(backoffInterval.NextBackOff()):
+			}
 			newReq := req.CloneVT()
-			newReq.OptionalCursor = &v1.Cursor{Token: cursor}
+			if cursor != "" {
+				newReq.OptionalCursor = &v1.Cursor{Token: cursor}
+			}
 			stream, err = spiceClient.ExportBulkRelationships(ctx, newReq)
 			if err != nil {
-				return errors.New("failed to retry request")
+				return fmt.Errorf("failed to retry request: %w", err)
 			}
 		case err != nil:
 			return err
 		case ctx.Err() != nil:
 			return fmt.Errorf("aborted backup: %w", err)
 		default:
+			retries = 0
+			backoffInterval.Reset()
 			cursor = msg.AfterResultCursor.Token
 			for _, r := range msg.Relationships {
 				if err := encoder.Append(r, cursor); err != nil {
