@@ -309,14 +309,22 @@ func (r *restorer) commitStream(ctx context.Context, bulkImportClient v1.Permiss
 	return nil
 }
 
-// writeBatchesWithRetry writes a set of batches using touch semantics and without transactional guarantees -
-// each batch will be committed independently. If a batch fails, it will be retried up to 10 times with a backoff.
-func (r *restorer) writeBatchesWithRetry(ctx context.Context, batches [][]*v1.Relationship) (uint, uint, error) {
+// newRetryBackoff returns the wait between retries of a failed request: it
+// starts at defaultBackoff and grows to 2s, both before jitter, and never
+// gives up on its own.
+func newRetryBackoff() *backoff.ExponentialBackOff {
 	backoffInterval := backoff.NewExponentialBackOff()
 	backoffInterval.InitialInterval = defaultBackoff
 	backoffInterval.MaxInterval = 2 * time.Second
 	backoffInterval.MaxElapsedTime = 0
 	backoffInterval.Reset()
+	return backoffInterval
+}
+
+// writeBatchesWithRetry writes a set of batches using touch semantics and without transactional guarantees -
+// each batch will be committed independently. If a batch fails, it will be retried up to 10 times with a backoff.
+func (r *restorer) writeBatchesWithRetry(ctx context.Context, batches [][]*v1.Relationship) (uint, uint, error) {
+	backoffInterval := newRetryBackoff()
 
 	var currentRetries, totalRetries, loadedRels uint
 	for _, batch := range batches {

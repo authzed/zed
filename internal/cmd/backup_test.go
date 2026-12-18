@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
@@ -752,6 +754,162 @@ func TestBackupCreateImplRecoversFromRetryableErrors(t *testing.T) {
 	mockClient.assertAllRecvCalls()
 }
 
+var errStreamReset = status.Error(codes.Internal, "stream terminated by RST_STREAM with error code: NO_ERROR")
+
+func streamReset() (*v1.ExportBulkRelationshipsResponse, error) {
+	return nil, errStreamReset
+}
+
+// exportBatch returns a recv call that yields relationship r<i> and cursor-<i>.
+func exportBatch(i int) func() (*v1.ExportBulkRelationshipsResponse, error) {
+	return func() (*v1.ExportBulkRelationshipsResponse, error) {
+		return &v1.ExportBulkRelationshipsResponse{
+			Relationships: []*v1.Relationship{{
+				Resource: &v1.ObjectReference{ObjectType: "resource", ObjectId: fmt.Sprintf("r%d", i)},
+				Relation: "view",
+				Subject: &v1.SubjectReference{
+					Object: &v1.ObjectReference{ObjectType: "user", ObjectId: "jim"},
+				},
+			}},
+			AfterResultCursor: &v1.Cursor{Token: fmt.Sprintf("cursor-%d", i)},
+		}, nil
+	}
+}
+
+func TestBackupCreateImplResumesAfterStreamResets(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// More resets than the retry limit, each one after a batch arrived.
+		resets := defaultMaxRetries + 2
+
+		mockClient := &mockClientForBackup{
+			t: t,
+			schemaCalls: []func() (*v1.ReadSchemaResponse, error){
+				func() (*v1.ReadSchemaResponse, error) {
+					return &v1.ReadSchemaResponse{ReadAt: &v1.ZedToken{Token: "init"}}, nil
+				},
+			},
+			exportCalls: []func(t *testing.T, req *v1.ExportBulkRelationshipsRequest){
+				func(_ *testing.T, _ *v1.ExportBulkRelationshipsRequest) {},
+			},
+		}
+		for i := range resets {
+			mockClient.recvCalls = append(mockClient.recvCalls, exportBatch(i), streamReset)
+			mockClient.exportCalls = append(mockClient.exportCalls, func(t *testing.T, req *v1.ExportBulkRelationshipsRequest) {
+				require.NotNil(t, req.OptionalCursor, "cursor should be set on retry")
+				require.Equal(t, fmt.Sprintf("cursor-%d", i), req.OptionalCursor.Token)
+			})
+		}
+		mockClient.recvCalls = append(mockClient.recvCalls, exportBatch(resets))
+
+		encoder := &backupformat.MockEncoder{}
+
+		start := time.Now()
+		err := backupCreateImpl(t.Context(), mockClient, encoder, "", 0)
+		require.NoError(t, err)
+		// A batch resets the backoff, so every wait is a short first one.
+		require.Less(t, time.Since(start), time.Second)
+
+		require.True(t, encoder.Complete, "expecting encoder to be marked complete")
+		require.Len(t, encoder.Relationships, resets+1)
+		for i, rel := range encoder.Relationships {
+			require.Equal(t, fmt.Sprintf("r%d", i), rel.Resource.ObjectId)
+		}
+
+		mockClient.assertAllRecvCalls()
+		require.Equal(t, len(mockClient.exportCalls), mockClient.exportCallsIndex)
+	})
+}
+
+func TestBackupCreateImplGivesUpWithoutProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// batches is how many batches arrive before every stream starts failing.
+		batches int
+	}{
+		{name: "before the first batch", batches: 0},
+		{name: "after a batch", batches: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				mockClient := &mockClientForBackup{
+					t: t,
+					schemaCalls: []func() (*v1.ReadSchemaResponse, error){
+						func() (*v1.ReadSchemaResponse, error) {
+							return &v1.ReadSchemaResponse{ReadAt: &v1.ZedToken{Token: "init"}}, nil
+						},
+					},
+					exportCalls: []func(t *testing.T, req *v1.ExportBulkRelationshipsRequest){
+						func(_ *testing.T, _ *v1.ExportBulkRelationshipsRequest) {},
+					},
+				}
+				for i := range tc.batches {
+					mockClient.recvCalls = append(mockClient.recvCalls, exportBatch(i))
+				}
+				// The initial stream fails, and so does every retry.
+				mockClient.recvCalls = append(mockClient.recvCalls, streamReset)
+				for range defaultMaxRetries {
+					mockClient.recvCalls = append(mockClient.recvCalls, streamReset)
+					mockClient.exportCalls = append(mockClient.exportCalls, func(t *testing.T, req *v1.ExportBulkRelationshipsRequest) {
+						require.Equal(t, "init", req.Consistency.GetAtExactSnapshot().GetToken())
+						if tc.batches == 0 {
+							require.Nil(t, req.OptionalCursor, "no cursor exists before the first batch")
+							return
+						}
+						require.Equal(t, fmt.Sprintf("cursor-%d", tc.batches-1), req.OptionalCursor.GetToken())
+					})
+				}
+
+				encoder := &backupformat.MockEncoder{}
+
+				start := time.Now()
+				err := backupCreateImpl(t.Context(), mockClient, encoder, "", 0)
+				require.ErrorContains(t, err, fmt.Sprintf("export made no progress after %d retries", defaultMaxRetries))
+				require.Equal(t, codes.Internal, status.Code(err))
+				// Without a batch in between, the waits grow from one retry to the next.
+				require.Greater(t, time.Since(start), 2*time.Second)
+				require.False(t, encoder.Complete)
+				require.Len(t, encoder.Relationships, tc.batches)
+
+				mockClient.assertAllRecvCalls()
+				require.Equal(t, len(mockClient.exportCalls), mockClient.exportCallsIndex)
+			})
+		})
+	}
+}
+
+func TestBackupCreateImplCanceledWhileWaitingToRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		mockClient := &mockClientForBackup{
+			t: t,
+			schemaCalls: []func() (*v1.ReadSchemaResponse, error){
+				func() (*v1.ReadSchemaResponse, error) {
+					return &v1.ReadSchemaResponse{ReadAt: &v1.ZedToken{Token: "init"}}, nil
+				},
+			},
+			recvCalls: []func() (*v1.ExportBulkRelationshipsResponse, error){
+				func() (*v1.ExportBulkRelationshipsResponse, error) {
+					// Fires during the wait that follows this failure.
+					time.AfterFunc(time.Millisecond, cancel)
+					return nil, errStreamReset
+				},
+			},
+			exportCalls: []func(t *testing.T, req *v1.ExportBulkRelationshipsRequest){
+				func(_ *testing.T, _ *v1.ExportBulkRelationshipsRequest) {},
+			},
+		}
+
+		start := time.Now()
+		err := backupCreateImpl(ctx, mockClient, &backupformat.MockEncoder{}, "", 0)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, 1, mockClient.exportCallsIndex, "no stream should be opened after cancellation")
+		// The shortest possible first wait is half of defaultBackoff.
+		require.Less(t, time.Since(start), defaultBackoff/2, "cancellation should end the wait early")
+	})
+}
+
 func TestBackupCreateImplPermissionDenied(t *testing.T) {
 	mockClient := &mockClientForBackup{
 		t: t,
@@ -948,16 +1106,21 @@ type mockClientForBackup struct {
 type mockExportStream struct {
 	grpc.ServerStreamingClient[v1.ExportBulkRelationshipsResponse]
 	mock *mockClientForBackup
+	// failed is set once Recv returns an error; a stream can't be read after that.
+	failed bool
 }
 
 func (s *mockExportStream) Recv() (*v1.ExportBulkRelationshipsResponse, error) {
+	require.False(s.mock.t, s.failed, "Recv called on a stream that already failed")
 	// If we've run through all our calls, return an EOF
 	if s.mock.recvCallIndex == len(s.mock.recvCalls) {
 		return nil, io.EOF
 	}
 	recvCall := s.mock.recvCalls[s.mock.recvCallIndex]
 	s.mock.recvCallIndex++
-	return recvCall()
+	resp, err := recvCall()
+	s.failed = err != nil
+	return resp, err
 }
 
 // mockReadRelStream implements grpc.ServerStreamingClient for ReadRelationships
