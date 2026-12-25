@@ -2,9 +2,12 @@ package backupformat
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -590,4 +593,107 @@ func TestProgressRenderingEncoder_Append(t *testing.T) {
 			}
 		})
 	}
+}
+
+func testRelationship(id int) *v1.Relationship {
+	return &v1.Relationship{
+		Resource: &v1.ObjectReference{ObjectType: "doc", ObjectId: strconv.Itoa(id)},
+		Relation: "viewer",
+		Subject:  &v1.SubjectReference{Object: &v1.ObjectReference{ObjectType: "user", ObjectId: "alice"}},
+	}
+}
+
+func storedRelationships(t *testing.T, filename string) []string {
+	t.Helper()
+	f, err := os.Open(filename)
+	require.NoError(t, err)
+	defer f.Close()
+
+	dec, err := NewDecoder(f)
+	require.NoError(t, err)
+
+	var ids []string
+	for {
+		rel, err := dec.Next()
+		if errors.Is(err, io.EOF) {
+			return ids
+		}
+		require.NoError(t, err)
+		ids = append(ids, rel.Resource.ObjectId)
+	}
+}
+
+func TestFileEncoderResumeAfterKill(t *testing.T) {
+	const total = 1000
+
+	expected := make([]string, 0, total)
+	for i := range total {
+		expected = append(expected, strconv.Itoa(i))
+	}
+
+	for _, pageSize := range []int{1, 30, 100, 250} {
+		// The process dies right after this many relationships were appended.
+		for _, killedAfter := range []int{251, 499, 500, 501, 777} {
+			t.Run(fmt.Sprintf("page size %d killed after %d", pageSize, killedAfter), func(t *testing.T) {
+				filename := filepath.Join(t.TempDir(), "test.zedbackup")
+
+				// Like the server, use one cursor per page, pointing past its last relationship.
+				cursorFor := func(i int) string {
+					return strconv.Itoa(min((i/pageSize+1)*pageSize, total))
+				}
+
+				killed, existed, err := NewFileEncoder(filename)
+				require.NoError(t, err)
+				require.False(t, existed)
+				require.NoError(t, killed.WriteSchema("definition user {}", "tok"))
+				for i := range killedAfter {
+					require.NoError(t, killed.Append(testRelationship(i), cursorFor(i)))
+				}
+				// SIGKILL: buffered data is lost and Close never runs. Only release the descriptor.
+				require.NoError(t, killed.file.Close())
+
+				resumed, existed, err := NewFileEncoder(filename)
+				require.NoError(t, err)
+				require.True(t, existed)
+				cursor, err := resumed.Cursor()
+				require.NoError(t, err)
+				start, err := strconv.Atoi(cursor)
+				require.NoError(t, err)
+				for i := start; i < total; i++ {
+					require.NoError(t, resumed.Append(testRelationship(i), cursorFor(i)))
+				}
+				resumed.MarkComplete()
+				require.NoError(t, resumed.Close())
+
+				require.Equal(t, expected, storedRelationships(t, filename))
+				require.NoFileExists(t, filename+".lock")
+			})
+		}
+	}
+}
+
+func TestFileEncoderResumeAfterInterrupt(t *testing.T) {
+	filename := filepath.Join(t.TempDir(), "test.zedbackup")
+
+	enc, _, err := NewFileEncoder(filename)
+	require.NoError(t, err)
+	require.NoError(t, enc.WriteSchema("definition user {}", "tok"))
+	for i := range 5 {
+		require.NoError(t, enc.Append(testRelationship(i), "cursor-5"))
+	}
+	// Close without MarkComplete is what happens on Ctrl-C.
+	require.NoError(t, enc.Close())
+
+	resumed, existed, err := NewFileEncoder(filename)
+	require.NoError(t, err)
+	require.True(t, existed)
+	cursor, err := resumed.Cursor()
+	require.NoError(t, err)
+	require.Equal(t, "cursor-5", cursor)
+	require.NoError(t, resumed.Append(testRelationship(5), "cursor-6"))
+	resumed.MarkComplete()
+	require.NoError(t, resumed.Close())
+
+	require.Equal(t, []string{"0", "1", "2", "3", "4", "5"}, storedRelationships(t, filename))
+	require.NoFileExists(t, filename+".lock")
 }
