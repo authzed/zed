@@ -35,6 +35,12 @@ type Encoder interface {
 	MarkComplete()
 }
 
+// minCheckpointRelationships is the least number of relationships that a file
+// backup buffers before it is flushed and its resume cursor is advanced. It
+// matches the default OCF block length and keeps blocks from becoming tiny when
+// the server returns a new cursor for every relationship.
+const minCheckpointRelationships = 100
+
 var (
 	_ Encoder = (*MockEncoder)(nil)
 	_ Encoder = (*RewriteEncoder)(nil)
@@ -100,6 +106,9 @@ func (e *RewriteEncoder) Close() error {
 type OcfEncoder struct {
 	w   io.Writer
 	enc *ocf.Encoder
+	// manualFlush stops the encoder from writing blocks on its own, so that the
+	// caller decides when relationships reach the writer.
+	manualFlush bool
 }
 
 func NewOcfEncoder(w io.Writer) *OcfEncoder {
@@ -117,6 +126,9 @@ func (e *OcfEncoder) encoder(revision string) (*ocf.Encoder, error) {
 	}
 
 	opts := []ocf.EncoderFunc{ocf.WithCodec(ocf.Snappy)}
+	if e.manualFlush {
+		opts = append(opts, ocf.WithBlockLength(0))
+	}
 	if revision != "" {
 		opts = append(opts, ocf.WithMetadata(map[string][]byte{metadataKeyZT: []byte(revision)}))
 	}
@@ -200,10 +212,17 @@ type OcfFileEncoder struct {
 	// for which lockfile-based progress tracking and Sync/Close are not
 	// applicable.
 	fileIsStream bool
-	// lastSyncedCursor is the most recent cursor value written to the lockfile.
-	// It is used to avoid redundant lockfile writes when the cursor has not
-	// advanced since the previous Append call.
-	lastSyncedCursor string
+	// pendingCursor is the cursor of the most recently appended relationships,
+	// which may still be buffered. A server page shares one cursor that points
+	// past its last relationship, so it must not reach the lockfile before the
+	// whole page has been written to the file.
+	pendingCursor string
+	// unsyncedRels is the number of relationships appended since the lockfile
+	// was last written.
+	unsyncedRels int
+	// appendFailed is true if a relationship could not be stored, in which case
+	// pendingCursor points past data that is missing from the file.
+	appendFailed bool
 	// completed indicates that the backup finished successfully. When true,
 	// Close removes the lockfile because no resume is needed.
 	completed bool
@@ -249,26 +268,44 @@ func NewFileEncoder(filename string) (e *OcfFileEncoder, existed bool, err error
 		}
 	}
 
-	return &OcfFileEncoder{file: f, fileIsStream: isStream, ocfEncoder: &OcfEncoder{w: f}}, backupExisted, nil
+	return &OcfFileEncoder{file: f, fileIsStream: isStream, ocfEncoder: &OcfEncoder{w: f, manualFlush: !isStream}}, backupExisted, nil
 }
 
 func (fe *OcfFileEncoder) Append(r *v1.Relationship, cursor string) error {
+	// A new cursor means that everything up to the previous one was appended.
+	// Streaming destinations (e.g. stdout) can't be resumed, so they have no checkpoints.
+	if !fe.fileIsStream && cursor != fe.pendingCursor && fe.unsyncedRels >= minCheckpointRelationships {
+		if err := fe.checkpoint(); err != nil {
+			fe.appendFailed = true
+			return err
+		}
+	}
+
 	if err := fe.ocfEncoder.Append(r, cursor); err != nil {
+		fe.appendFailed = true
 		return fmt.Errorf("error storing relationship: %w", err)
 	}
+	fe.pendingCursor = cursor
+	fe.unsyncedRels++
 
-	// Streaming destinations (e.g. stdout) can't be resumed, so skip writing the cursor lockfile.
-	if fe.fileIsStream {
-		return nil
+	return nil
+}
+
+// checkpoint writes all buffered relationships to the file and only then
+// stores their cursor in the lockfile, so that a resumed backup never starts
+// past relationships that are missing from the file.
+func (fe *OcfFileEncoder) checkpoint() error {
+	if err := fe.ocfEncoder.Close(); err != nil {
+		return err
 	}
+	return fe.storeCursor()
+}
 
-	if cursor != fe.lastSyncedCursor { // Only write to disk when necessary
-		if err := atomic.WriteFile(fe.lockFileName(), bytes.NewBufferString(cursor)); err != nil {
-			return fmt.Errorf("failed to store cursor in lockfile: %w", err)
-		}
-		fe.lastSyncedCursor = cursor
+func (fe *OcfFileEncoder) storeCursor() error {
+	if err := atomic.WriteFile(fe.lockFileName(), bytes.NewBufferString(fe.pendingCursor)); err != nil {
+		return fmt.Errorf("failed to store cursor in lockfile: %w", err)
 	}
-
+	fe.unsyncedRels = 0
 	return nil
 }
 
@@ -292,20 +329,27 @@ func (fe *OcfFileEncoder) Close() error {
 		return errors.Join(flushErr, fe.file.Sync(), fe.file.Close())
 	}
 
-	removeCompleted := func() error {
+	closeErr := safeClose()
+
+	finalizeLockFile := func() error {
 		if fe.fileIsStream {
 			return nil
 		}
 		if fe.completed {
-			return os.Remove(fe.lockFileName())
+			// Backups that fit in a single checkpoint never create a lockfile.
+			if err := os.Remove(fe.lockFileName()); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			return nil
+		}
+		// The backup was interrupted: resume after the relationships that were just flushed.
+		if closeErr == nil && fe.unsyncedRels > 0 && !fe.appendFailed {
+			return fe.storeCursor()
 		}
 		return nil
 	}
 
-	return errors.Join(
-		safeClose(),
-		removeCompleted(),
-	)
+	return errors.Join(closeErr, finalizeLockFile())
 }
 
 func (fe *OcfFileEncoder) MarshalZerologObject(e *zerolog.Event) {
