@@ -265,6 +265,73 @@ func TestLookupResourcesMaxRecursionDebug(t *testing.T) {
 	require.Contains(t, outputString, "- folder:a#view", "should contain reference to cycle member")
 }
 
+func TestCheckBulkWithSubjectRelation(t *testing.T) {
+	ctx := t.Context()
+	srv := zedtesting.NewTestServer(ctx, t)
+	go func() {
+		assert.NoError(t, srv.Run(ctx))
+	}()
+	conn, err := srv.NewClient()
+	require.NoError(t, err)
+
+	originalClient := client.NewClient
+	defer func() {
+		client.NewClient = originalClient
+	}()
+
+	client.NewClient = zedtesting.ClientFromConn(conn)
+
+	c, err := zedtesting.ClientFromConn(conn)(nil)
+	require.NoError(t, err)
+
+	schema := `
+	definition user {}
+
+	definition group {
+		relation member: user
+	}
+
+	definition document {
+		relation viewer: group#member
+		permission view = viewer
+	}
+	`
+	_, err = c.WriteSchema(ctx, &v1.WriteSchemaRequest{Schema: schema})
+	require.NoError(t, err)
+
+	_, err = c.WriteRelationships(ctx, &v1.WriteRelationshipsRequest{
+		Updates: []*v1.RelationshipUpdate{
+			{
+				Operation:    v1.RelationshipUpdate_OPERATION_TOUCH,
+				Relationship: tuple.MustParseV1Rel("document:1#viewer@group:eng#member"),
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	var output strings.Builder
+	previousPrintf := console.Printf
+	defer func() {
+		console.Printf = previousPrintf
+	}()
+	console.Printf = func(format string, a ...any) {
+		fmt.Fprintf(&output, format, a...)
+	}
+
+	cmd := zedtesting.CreateTestCobraCommandWithFlagValue(t,
+		zedtesting.BoolFlag{FlagName: "consistency-full", FlagValue: true},
+		zedtesting.StringFlag{FlagName: "consistency-at-least"},
+		zedtesting.BoolFlag{FlagName: "consistency-min-latency", FlagValue: false},
+		zedtesting.StringFlag{FlagName: "consistency-at-exactly"},
+		zedtesting.BoolFlag{FlagName: "json"},
+		zedtesting.BoolFlag{FlagName: "explain"},
+		zedtesting.BoolFlag{FlagName: "schema"})
+
+	err = checkBulkCmdFunc(cmd, []string{"document:1#view@group:eng#member", "document:1#view@group:eng"})
+	require.NoError(t, err)
+	require.Equal(t, "document:1#view@group:eng#member => true\ndocument:1#view@group:eng => false\n", output.String())
+}
+
 func testLookupResourcesCommand(t *testing.T, limit uint32, batchSize uint32, debug bool) *cobra.Command {
 	return zedtesting.CreateTestCobraCommandWithFlagValue(t,
 		zedtesting.BoolFlag{FlagName: "consistency-full", FlagValue: true},

@@ -283,6 +283,7 @@ func checkBulkCmdFunc(cmd *cobra.Command, args []string) error {
 					ObjectType: rel.Subject.Object.ObjectType,
 					ObjectId:   rel.Subject.Object.ObjectId,
 				},
+				OptionalRelation: rel.Subject.OptionalRelation,
 			},
 		}
 		if rel.OptionalCaveat != nil {
@@ -329,8 +330,12 @@ func checkBulkCmdFunc(cmd *cobra.Command, args []string) error {
 	}
 
 	for _, item := range resp.Pairs {
-		console.Printf("%s:%s#%s@%s:%s => ",
-			item.Request.Resource.ObjectType, item.Request.Resource.ObjectId, item.Request.Permission, item.Request.Subject.Object.ObjectType, item.Request.Subject.Object.ObjectId)
+		subject := item.Request.Subject.Object.ObjectType + ":" + item.Request.Subject.Object.ObjectId
+		if item.Request.Subject.OptionalRelation != "" {
+			subject += "#" + item.Request.Subject.OptionalRelation
+		}
+		console.Printf("%s:%s#%s@%s => ",
+			item.Request.Resource.ObjectType, item.Request.Resource.ObjectId, item.Request.Permission, subject)
 
 		switch responseType := item.Response.(type) {
 		case *v1.CheckBulkPermissionsPair_Item:
